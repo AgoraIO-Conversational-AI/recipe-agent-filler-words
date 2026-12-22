@@ -45,10 +45,11 @@ With:
 | `AGORA_APP_ID` | — | required |
 | `AGORA_APP_CERTIFICATE` | — | required |
 | `OPENAI_MODEL` | `gpt-4o-mini` | OpenAI model for the assistant |
-| `OPENAI_API_KEY` | — | optional for static mode; **required for generated mode** (V3 generates fillers only with a BYO OpenAI/Groq/xAI LLM whose key is a `$secrets` reference; a raw key is stored in the `fillerwords` secret set) |
+| `OPENAI_API_KEY` | — | optional for static mode; **required for generated mode** (V3 generates fillers only with a BYO OpenAI/Groq/xAI LLM whose key is a `$secrets` reference; a raw key is stored in the `fillerwords` secret set, or `FILLER_SECRET_SET_NAME`) |
 | `OPENAI_BASE_URL` | OpenAI chat completions | BYO URL, used only with `OPENAI_API_KEY` |
 | `TTS_VOICE` | `English_captivating_female1` | MiniMax TTS voice |
 | `AGENT_GREETING` | built-in | Optional opening line override |
+| `FILLER_SECRET_SET_NAME` | `fillerwords` | Project secret set for a raw key in generated mode; 1-64 letters, digits or underscores. An existing set's key is replaced with a logged warning |
 | `FILLER_WORDS_MODE` | `static` | Initial web selection (via `/filler_config`) and default when `/startAgent` omits `fillerWordsMode` |
 
 ## Patterns
@@ -58,9 +59,11 @@ With:
 - `OPENAI_API_KEY` is optional for static mode: Agora manages the OpenAI key by
   default (keyless). Generated mode returns HTTP 400 without it.
 - Generated mode sends the key as a project secret reference. A raw key is
-  stored once per process in the `fillerwords` secret set (`openai_api_key`) and
-  referenced as `$secrets.fillerwords.openai_api_key`; static mode sends the key
-  directly. Do not send a raw key with generated fillers: Prod rejects it.
+  stored once per process in the `fillerwords` secret set (or
+  `FILLER_SECRET_SET_NAME`; key `openai_api_key`) and referenced as
+  `$secrets.<set>.openai_api_key`; static mode sends the key directly. Replacing
+  an existing set's key logs a warning; never log the key value. Do not send a
+  raw key with generated fillers: Prod rejects it.
 - Edit `FILLER_PHRASES` in `server/src/filler_config.py` to customise the filler list.
 - Read `/api/filler_config` before enabling the mode selector. Use the backend's
   `default_mode` for the initial selection and preserve later user selections.

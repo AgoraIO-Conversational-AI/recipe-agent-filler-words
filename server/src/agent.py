@@ -9,8 +9,8 @@ smoothing and graceful exit on the V3 Platform API. The pipeline is:
 OpenAI is Agora-managed (keyless by default). OPENAI_API_KEY is optional for
 static fillers and required for generated fillers. V3 generates fillers only when
 the LLM key is a project secret reference, so in generated mode a raw key is
-stored once in the project secret set `fillerwords` and sent as
-`$secrets.fillerwords.openai_api_key`.
+stored once in a project secret set (`fillerwords`, or FILLER_SECRET_SET_NAME)
+and sent as `$secrets.<set>.openai_api_key`.
 
 Features:
   - filler_words: static phrases, or LLM-generated phrases during latency gaps
@@ -19,6 +19,7 @@ Features:
 import asyncio
 import logging
 import os
+import re
 from typing import Any, Dict, Optional
 
 from agora_agent import AsyncAgora, V3ApiError
@@ -38,8 +39,22 @@ DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1/chat/completions"
 # Generated fillers need the LLM key as a project secret reference
 # ($secrets.<set>.<key>). A raw OPENAI_API_KEY is stored here on first use.
 SECRET_REF_PREFIX = "$secrets."
-GENERATED_KEY_SECRET_SET = "fillerwords"
+DEFAULT_GENERATED_KEY_SECRET_SET = "fillerwords"
 GENERATED_KEY_SECRET_KEY = "openai_api_key"
+# Secret set names: 1-64 letters, digits or underscores (same rule as secret_ref).
+SECRET_SET_NAME_PATTERN = re.compile(r"[A-Za-z0-9_]{1,64}")
+
+
+def resolve_secret_set_name() -> str:
+    """Return the secret set for generated mode from FILLER_SECRET_SET_NAME."""
+    name = (os.getenv("FILLER_SECRET_SET_NAME") or "").strip()
+    if not name:
+        return DEFAULT_GENERATED_KEY_SECRET_SET
+    if not SECRET_SET_NAME_PATTERN.fullmatch(name):
+        raise ValueError(
+            "FILLER_SECRET_SET_NAME must be 1-64 letters, digits or underscores"
+        )
+    return name
 
 # Limits of the v3 API for RTC sessions.
 MAX_CHANNEL_NAME_BYTES = 64
@@ -102,6 +117,9 @@ class Agent:
         if not self.app_id or not self.app_certificate:
             raise ValueError("AGORA_APP_ID and AGORA_APP_CERTIFICATE are required")
 
+        # Project secret set that holds a raw OPENAI_API_KEY in generated mode.
+        self.secret_set_name = resolve_secret_set_name()
+
         self.client = AsyncAgora(
             app_id=self.app_id,
             app_certificate=self.app_certificate,
@@ -117,30 +135,46 @@ class Agent:
         """Return the LLM key as a project secret reference for generated fillers.
 
         A `$secrets.<set>.<key>` value in OPENAI_API_KEY is used as is. A raw key
-        is written to the `fillerwords` secret set once per process, creating the
-        set or replacing its `openai_api_key` value, and then referenced.
+        is written to the project secret set `self.secret_set_name` (default
+        `fillerwords`, set by FILLER_SECRET_SET_NAME) once per process, creating
+        the set or replacing its `openai_api_key` value, and then referenced.
+        The key value is never logged.
         """
         if self.openai_api_key.startswith(SECRET_REF_PREFIX):
             return self.openai_api_key
         async with self._generated_key_lock:
             if self._generated_key_ref is None:
+                set_name = self.secret_set_name
                 try:
                     await self.client.secrets.create(
-                        name=GENERATED_KEY_SECRET_SET,
+                        name=set_name,
                         secrets={GENERATED_KEY_SECRET_KEY: self.openai_api_key},
+                    )
+                    logger.info(
+                        "Stored OPENAI_API_KEY in new project secret set %r (key %r)",
+                        set_name,
+                        GENERATED_KEY_SECRET_KEY,
                     )
                 except V3ApiError as exc:
                     if exc.status_code != 409:
                         raise
                     # The set already exists: replace the stored key value.
+                    logger.warning(
+                        "Project secret set %r already exists; replacing its %r value "
+                        "with this backend's OPENAI_API_KEY. Every backend on this App "
+                        "ID that references $secrets.%s.%s now uses this key. Set "
+                        "FILLER_SECRET_SET_NAME to use a separate set.",
+                        set_name,
+                        GENERATED_KEY_SECRET_KEY,
+                        set_name,
+                        GENERATED_KEY_SECRET_KEY,
+                    )
                     await self.client.secrets.set_key(
-                        name=GENERATED_KEY_SECRET_SET,
+                        name=set_name,
                         key=GENERATED_KEY_SECRET_KEY,
                         value=self.openai_api_key,
                     )
-                self._generated_key_ref = secret_ref(
-                    GENERATED_KEY_SECRET_SET, GENERATED_KEY_SECRET_KEY
-                )
+                self._generated_key_ref = secret_ref(set_name, GENERATED_KEY_SECRET_KEY)
             return self._generated_key_ref
 
     def _llm(self, api_key: Optional[str] = None) -> OpenAI:

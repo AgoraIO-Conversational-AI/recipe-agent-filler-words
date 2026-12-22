@@ -4,6 +4,7 @@ The SDK's HTTP transport is monkeypatched, so no Agora cloud or real credentials
 """
 import asyncio
 import json
+import logging
 import sys
 
 import httpx
@@ -260,6 +261,58 @@ def test_generated_mode_replaces_key_when_secret_set_exists(fake_env, monkeypatc
     assert calls[1] == ("PUT", f"{SECRETS_URL}/fillerwords/keys/openai_api_key", {"value": "sk-test"})
     assert calls[2][:2] == ("POST", f"{SESSIONS_URL}/ephemeral")
     assert calls[2][2]["agent"]["pipeline"]["llm"]["credential"]["fields"] == {"api_key": KEY_REF}
+
+
+def test_generated_mode_warns_without_the_key_when_replacing_a_set(fake_env, monkeypatch, caplog):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-value")
+    _mock_secrets(monkeypatch, create_status=409)
+    with caplog.at_level(logging.INFO, logger="uvicorn.error"):
+        asyncio.run(_fresh_agent_module().Agent().start("ch", 111, 222, filler_words_mode="generated"))
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "'fillerwords' already exists" in message and "FILLER_SECRET_SET_NAME" in message
+    assert "sk-secret-value" not in caplog.text
+
+
+def test_generated_mode_logs_create_without_the_key(fake_env, monkeypatch, caplog):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-value")
+    _mock_secrets(monkeypatch)
+    with caplog.at_level(logging.INFO, logger="uvicorn.error"):
+        asyncio.run(_fresh_agent_module().Agent().start("ch", 111, 222, filler_words_mode="generated"))
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert "new project secret set 'fillerwords'" in caplog.text
+    assert "sk-secret-value" not in caplog.text
+
+
+@pytest.mark.parametrize("create_status", [201, 409])
+def test_generated_mode_uses_custom_secret_set_name(fake_env, monkeypatch, create_status):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("FILLER_SECRET_SET_NAME", "fillers_dev_alice")
+    api = _mock_secrets(monkeypatch, create_status=create_status)
+    asyncio.run(_fresh_agent_module().Agent().start("ch", 111, 222, filler_words_mode="generated"))
+    calls = api["requests"]
+    assert calls[0][:2] == ("POST", SECRETS_URL)
+    assert calls[0][2] == {"name": "fillers_dev_alice", "secrets": {"openai_api_key": "sk-test"}}
+    if create_status == 409:
+        assert calls[1] == ("PUT", f"{SECRETS_URL}/fillers_dev_alice/keys/openai_api_key", {"value": "sk-test"})
+    session_body = calls[-1][2]
+    assert session_body["agent"]["pipeline"]["llm"]["credential"]["fields"] == {
+        "api_key": "$secrets.fillers_dev_alice.openai_api_key"
+    }
+    assert "fillerwords" not in json.dumps(calls)
+
+
+def test_blank_secret_set_name_uses_default(fake_env, monkeypatch):
+    monkeypatch.setenv("FILLER_SECRET_SET_NAME", "  ")
+    assert _fresh_agent_module().Agent().secret_set_name == "fillerwords"
+
+
+@pytest.mark.parametrize("name", ["filler-words", "fillers.dev", "a b", "x" * 65, "$secrets"])
+def test_invalid_secret_set_name_is_rejected(fake_env, monkeypatch, name):
+    monkeypatch.setenv("FILLER_SECRET_SET_NAME", name)
+    with pytest.raises(ValueError, match="FILLER_SECRET_SET_NAME"):
+        _fresh_agent_module().Agent()
 
 
 def test_static_mode_sends_raw_key_without_storing_it(fake_env, monkeypatch):

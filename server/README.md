@@ -27,11 +27,20 @@ ready, fails, or returns empty text. On V3 this needs a bring-your-own
 
 V3 accepts generated fillers only when the LLM key is a project secret
 reference (`$secrets.<set>.<key>`). In generated mode the backend stores a raw
-`OPENAI_API_KEY` once per process in the project secret set `fillerwords` (key
-`openai_api_key`, created or replaced) and sends
-`$secrets.fillerwords.openai_api_key`. If `OPENAI_API_KEY` is already a
-`$secrets.` reference, it is sent as is and nothing is stored. Static mode sends
-the key directly.
+`OPENAI_API_KEY` once per process in a project secret set (key
+`openai_api_key`) and sends `$secrets.<set>.openai_api_key`. The set is
+`fillerwords` unless `FILLER_SECRET_SET_NAME` names another one (1-64 letters,
+digits or underscores; an invalid name stops the agent from starting). If
+`OPENAI_API_KEY` is already a `$secrets.` reference, it is sent as is and nothing
+is stored. Static mode sends the key directly.
+
+Secret sets belong to the project (App ID), not to one backend. If the set
+already exists, the backend replaces its `openai_api_key` value and logs a
+warning naming the set; the key value is never logged. Every backend on the same
+App ID that uses that set then sends the last stored key. Give each developer or
+environment its own `FILLER_SECRET_SET_NAME`, or set `OPENAI_API_KEY` to a
+`$secrets.` reference you manage yourself. To remove a stored key, delete the
+secret set in Agora Console or with the SDK's `client.secrets.delete`.
 
 `FILLER_WORDS_MODE` supplies the initial web selection and the mode for requests
 that omit `fillerWordsMode`; it defaults to `static`. The web app reads the

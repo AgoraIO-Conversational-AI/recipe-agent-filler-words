@@ -85,8 +85,9 @@ Backend env file: [`server/.env.example`](server/.env.example).
 | `AGORA_APP_ID` | yes | — | Agora Console → Project → App ID |
 | `AGORA_APP_CERTIFICATE` | yes | — | Agora Console → Project → App Certificate |
 | `OPENAI_MODEL` | | `gpt-4o-mini` | OpenAI model for the assistant |
-| `OPENAI_API_KEY` | Generated mode | — | Not needed for static mode, where Agora manages the OpenAI key. **Required for generated mode**: V3 generates fillers only with a bring-your-own OpenAI, Groq or xAI LLM whose key is a project secret reference. The backend stores a raw key once in the project secret set `fillerwords` and sends `$secrets.fillerwords.openai_api_key`; a `$secrets.<set>.<key>` value is sent as is. |
+| `OPENAI_API_KEY` | Generated mode | — | Not needed for static mode, where Agora manages the OpenAI key. **Required for generated mode**: V3 generates fillers only with a bring-your-own OpenAI, Groq or xAI LLM whose key is a project secret reference. The backend stores a raw key once in the project secret set `fillerwords` (or `FILLER_SECRET_SET_NAME`) and sends `$secrets.<set>.openai_api_key`; a `$secrets.<set>.<key>` value is sent as is. |
 | `OPENAI_BASE_URL` | | `https://api.openai.com/v1/chat/completions` | BYO chat-completions URL, used only with `OPENAI_API_KEY`. Generated fillers need a URL ending in `/chat/completions`. |
+| `FILLER_SECRET_SET_NAME` | | `fillerwords` | Project secret set that stores a raw `OPENAI_API_KEY` in generated mode (1-64 letters, digits or underscores). The set is shared across the App ID: an existing set's key is replaced and a warning is logged. Use a unique name per developer or environment. |
 | `FILLER_WORDS_MODE` | | `static` | Initial web selection and default for API requests that omit `fillerWordsMode`; accepts `static` or `generated`. A manual selection takes precedence for that conversation. |
 | `TTS_VOICE` | | `English_captivating_female1` | MiniMax TTS voice |
 | `AGENT_GREETING` | | built-in | Optional opening line override |
