@@ -15,9 +15,9 @@ Browser
 Next.js  (rewrites /api/* → AGENT_BACKEND_URL)
   ▼
 Agent backend (server/, :8000)
-  │  builds session with OpenAI(model=OPENAI_MODEL, system_messages=[friendly assistant])
-  │  filler_words: static or Engine 2.12 generated phrase during LLM latency
-  │  farewell_config: graceful exit on stop (graceful_enabled=true, graceful_timeout_seconds=5)
+  │  starts a V3 session: instructions=[friendly assistant], OpenAI(model=OPENAI_MODEL)
+  │  filler_words: static or generated phrase during LLM latency
+  │  lifecycle.graceful_stop: graceful exit on stop (enabled=true, timeout_ms=5000)
   ▼
 Agora ConvoAI Cloud
   │  user speech → Deepgram STT (managed, nova-3)
@@ -28,23 +28,25 @@ Agora ConvoAI Cloud
 User hears the agent; RTM transcript + metrics → web UI
 ```
 
-`POST /api/stopAgent { agentId }` ends the session. The agent speaks a farewell
-phrase before leaving the channel (`farewell_config`).
+`POST /api/stopAgent { agentId }` ends the session. With `lifecycle.graceful_stop`
+the agent gets up to 5 s to finish speaking before leaving the channel.
 
 ## Why no llm/ service
 
 This recipe uses the **managed OpenAI vendor**
 (`agora_agent.agentkit.vendors.OpenAI`). Agora holds the OpenAI API key on its
-cloud; the recipe is zero-key by default. An optional `OPENAI_API_KEY` env var
-lets you bring your own account if needed.
+cloud; static mode is zero-key. An `OPENAI_API_KEY` env var switches the LLM to
+your own account, and generated fillers require it.
 
 This means:
 - No `llm/` service to expose publicly.
 - No tunnel (ngrok) is required for either filler mode.
 - The only required credentials are `AGORA_APP_ID` + `AGORA_APP_CERTIFICATE`.
 
-Generated mode uses the SDK's default Engine-managed generator for the App ID.
-No filler provider URL, API key, or model is configured by the developer.
+Generated mode is the exception: on V3, Engine generates fillers with the
+session's own LLM, and only a bring-your-own OpenAI, Groq or xAI LLM on a
+`/chat/completions` URL may do that. Without `OPENAI_API_KEY` the backend
+returns HTTP 400 for generated mode instead of starting a session.
 
 ## Filler words
 
@@ -55,30 +57,37 @@ No filler provider URL, API key, or model is configured by the developer.
   which resolves `FILLER_WORDS_MODE` (default `static`), then lets the user select
   `static` or `generated` per conversation. It sends the selection as
   `fillerWordsMode` in `/startAgent`. When omitted, the backend uses the same
-  environment default. Generated mode adds the Engine 2.12
-  `content.generated_config`. Generated mode uses the App ID's Engine-managed
-  generator by default and always includes the static fallback list. Both modes
+  environment default. Generated mode sends `content: {mode: "generated",
+  instructions, fallback_strategy: "static"}`. Both modes
   explicitly use `FILLER_RESPONSE_WAIT_MS = 1500`, matching the Engine default.
   A primary LLM response before the deadline cancels the filler. Generated mode
   starts filler generation in parallel with the primary LLM; at the deadline it
   plays a ready generated phrase or the static fallback and cancels any pending
   generation.
-- `build_generated_filler_words()` — omits `llm_provider` to use the SDK's
-  default Engine-managed generator. Sets `context_message_limit=4` and
-  `history_character_limit=1000` to bound recent conversation context.
-- `build_farewell()` — returns the `farewell_config` dict embedded in
-  `parameters`. Enables graceful exit with a 5-second window for the agent to
-  speak a farewell before leaving the channel.
+- `build_generated_filler_words()` — the generated content with the built-in
+  prompt. The V2 `context_message_limit` and `history_character_limit` settings
+  don't exist on V3.
+- `build_graceful_stop()` — returns `{"enabled": True, "timeout_ms": 5000}`, sent
+  as the session's `lifecycle.graceful_stop` (V2 `farewell_config`). The agent
+  gets a 5-second window to finish speaking before leaving the channel.
 
-Generated mode always omits `llm_provider`, selecting the SDK's Engine-managed
-path. Legacy `FILLER_LLM_*` environment variables are ignored.
+Legacy `FILLER_LLM_*` environment variables are ignored.
+
+| V2 field | V3 field |
+| --- | --- |
+| `filler_words.enable` | `filler_words.enabled` |
+| `trigger.fixed_time_config.response_wait_ms` | `trigger: {mode: "fixed_time", response_wait_ms}` |
+| `content.static_config.{phrases, selection_rule}` | `content: {mode: "static", phrases, selection_rule}` |
+| `content.generated_config.{prompt, fallback_strategy}` | `content: {mode: "generated", instructions, fallback_strategy}` |
+| `parameters.farewell_config` | `lifecycle.graceful_stop: {enabled, timeout_ms}` |
 
 ## Generated filler verification
 
-Select **Generated** in the web UI and start a conversation. The App ID must
-have the Engine generator enabled. API callers can send `fillerWordsMode` or
-use the `FILLER_WORDS_MODE=generated` backend default. No custom endpoint is
-required.
+Set `OPENAI_API_KEY`, select **Generated** in the web UI and start a
+conversation. The backend stores a raw key in the project secret set
+`fillerwords` and sends `$secrets.fillerwords.openai_api_key`, because V3
+generates fillers only with a secret-referenced BYO key. API callers can send `fillerWordsMode` or use the
+`FILLER_WORDS_MODE=generated` backend default. No custom endpoint is required.
 
 ## API (agent backend, port 8000)
 
