@@ -14,11 +14,28 @@ FAKE_ENV = {
     "AGORA_APP_CERTIFICATE": "fedcba9876543210fedcba9876543210",
 }
 
+OPTIONAL_ENV = (
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "OPENAI_MODEL",
+    "OPENAI_REALTIME_API_KEY",
+    "OPENAI_REALTIME_MODEL",
+    "AGENT_GREETING",
+    "FILLER_WORDS_MODE",
+    "REPLY_STYLE",
+    "ASSISTANT_NAME",
+    "AGENT_EXIT_MESSAGE",
+    "TTS_VOICE",
+)
+
 
 @pytest.fixture
 def fake_env(monkeypatch):
     import dotenv
     monkeypatch.setattr(dotenv, "load_dotenv", lambda *a, **k: False)
+    # Optional settings a developer may have exported must not leak into tests.
+    for key in OPTIONAL_ENV:
+        monkeypatch.delenv(key, raising=False)
     for key, value in FAKE_ENV.items():
         monkeypatch.setenv(key, value)
     return dict(FAKE_ENV)
@@ -29,8 +46,8 @@ class FakeAgent:
         self.started = []
         self.stopped = []
 
-    async def start(self, channel_name, agent_uid, user_uid, output_audio_codec=None, filler_words_mode=None):
-        self.started.append((channel_name, agent_uid, user_uid, output_audio_codec, filler_words_mode))
+    async def start(self, channel_name, agent_uid, user_uid, **kwargs):
+        self.started.append((channel_name, agent_uid, user_uid, kwargs))
         return {"agent_id": f"fake-agent-{agent_uid}", "channel_name": channel_name, "status": "started"}
 
     async def stop(self, agent_id):

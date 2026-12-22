@@ -32,7 +32,7 @@ def test_filler_config_rejects_invalid_environment_default(client, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["static", "generated", None])
-def test_start_forwards_mode_and_preserves_optional_codec(client, mode):
+def test_start_forwards_mode_and_ignores_legacy_codec(client, mode):
     payload = {
         "channelName": "mode-test",
         "rtcUid": 111,
@@ -46,7 +46,8 @@ def test_start_forwards_mode_and_preserves_optional_codec(client, mode):
 
     assert response.status_code == 200
     assert response.json()["data"]["agent_id"] == "fake-agent-111"
-    assert client.fake_agent.started == [("mode-test", 111, 222, "OPUS", mode)]
+    # V3 has no output_audio_codec setting; the field is accepted and ignored.
+    assert client.fake_agent.started == [("mode-test", 111, 222, {"filler_words_mode": mode})]
 
 
 @pytest.mark.parametrize("mode", ["unsupported", "", 123])

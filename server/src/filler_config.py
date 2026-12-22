@@ -1,13 +1,16 @@
-"""Pure builders for Agora filler-words + graceful-exit config.
+"""Pure builders for Agora filler-words + graceful-stop config (V3 Platform API).
 
 The generated filler provider is called by Agora Engine. This module only
-builds the join payload and never makes an LLM request itself.
+builds the session payload and never makes an LLM request itself.
 """
 
 import os
 
 # Match Engine's default wait. A primary LLM response before this deadline wins.
 FILLER_RESPONSE_WAIT_MS = 1500
+
+# How long the agent may finish speaking after a stop request.
+GRACEFUL_STOP_TIMEOUT_MS = 5000
 
 FILLER_PHRASES = [
     "Let me think about that for a second.",
@@ -24,20 +27,21 @@ DEFAULT_GENERATED_PROMPT = (
     "question. End the phrase with appropriate punctuation."
 )
 
+FILLER_MODES = ("static", "generated")
+
+
+def _trigger() -> dict:
+    return {"mode": "fixed_time", "response_wait_ms": FILLER_RESPONSE_WAIT_MS}
+
 
 def build_static_filler_words() -> dict:
     return {
-        "enable": True,
-        "trigger": {
-            "mode": "fixed_time",
-            "fixed_time_config": {"response_wait_ms": FILLER_RESPONSE_WAIT_MS},
-        },
+        "enabled": True,
+        "trigger": _trigger(),
         "content": {
             "mode": "static",
-            "static_config": {
-                "phrases": list(FILLER_PHRASES),
-                "selection_rule": "shuffle",
-            },
+            "phrases": list(FILLER_PHRASES),
+            "selection_rule": "shuffle",
         },
     }
 
@@ -46,36 +50,40 @@ def build_generated_filler_words(
     *,
     prompt: str | None = None,
 ) -> dict:
-    """Build generated fillers using the SDK's default Engine-managed provider."""
-    resolved_prompt = (prompt or DEFAULT_GENERATED_PROMPT).strip()
+    """Build generated fillers.
 
-    # Omit llm_provider so the SDK uses Engine's default generator settings.
-    generated_config = {
-        "prompt": resolved_prompt,
-        "fallback_strategy": "static",
-        "context_message_limit": 4,
-        "history_character_limit": 1000,
+    On V3, Engine generates the fillers with the session's own LLM, which must
+    be a bring-your-own OpenAI, Groq or xAI key on a /chat/completions URL.
+    Agora-managed LLMs are not supported for generated fillers. When a phrase
+    is not ready at the deadline, Engine falls back to static behaviour.
+    """
+    resolved_prompt = (prompt or DEFAULT_GENERATED_PROMPT).strip()
+    return {
+        "enabled": True,
+        "trigger": _trigger(),
+        "content": {
+            "mode": "generated",
+            "instructions": resolved_prompt,
+            "fallback_strategy": "static",
+        },
     }
 
-    # Share the same trigger and phrase list with static mode. Generated mode
-    # uses these phrases as its fallback when generation misses the deadline.
-    filler_words = build_static_filler_words()
-    filler_words["content"].update({
-        "mode": "generated",
-        "generated_config": generated_config,
-    })
-    return filler_words
+
+def resolve_filler_mode(mode: str | None = None) -> str:
+    """Return the requested mode, or FILLER_WORDS_MODE (default static)."""
+    selected_mode = (mode or os.getenv("FILLER_WORDS_MODE", "static")).strip().lower()
+    if selected_mode not in FILLER_MODES:
+        raise ValueError("FILLER_WORDS_MODE must be 'static' or 'generated'")
+    return selected_mode
 
 
 def build_filler_words(mode: str | None = None) -> dict:
     """Build filler config, keeping static mode as the safe default."""
-    selected_mode = (mode or os.getenv("FILLER_WORDS_MODE", "static")).strip().lower()
-    if selected_mode == "static":
+    if resolve_filler_mode(mode) == "static":
         return build_static_filler_words()
-    if selected_mode == "generated":
-        return build_generated_filler_words()
-    raise ValueError("FILLER_WORDS_MODE must be 'static' or 'generated'")
+    return build_generated_filler_words()
 
 
-def build_farewell() -> dict:
-    return {"graceful_enabled": True, "graceful_timeout_seconds": 5}
+def build_graceful_stop() -> dict:
+    """V3 `lifecycle.graceful_stop`: let the agent finish its goodbye on stop."""
+    return {"enabled": True, "timeout_ms": GRACEFUL_STOP_TIMEOUT_MS}

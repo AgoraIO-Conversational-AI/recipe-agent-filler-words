@@ -2,47 +2,86 @@
 Agent — Filler Words Recipe
 
 High-level API for managing Agora Conversational AI Agents with latency
-smoothing and graceful exit. The pipeline is:
+smoothing and graceful exit on the V3 Platform API. The pipeline is:
 
   DeepgramSTT(nova-3) → OpenAI (friendly assistant) → MiniMaxTTS
 
-OpenAI is Agora-managed (keyless by default). OPENAI_API_KEY is optional — set
-it only if your account requires a BYO key.
+OpenAI is Agora-managed (keyless by default). OPENAI_API_KEY is optional for
+static fillers and required for generated fillers. V3 generates fillers only when
+the LLM key is a project secret reference, so in generated mode a raw key is
+stored once in the project secret set `fillerwords` and sent as
+`$secrets.fillerwords.openai_api_key`.
 
 Features:
-  - filler_words: static or Engine 2.12 LLM-generated phrases during latency gaps
-  - farewell_config: graceful exit before the agent leaves on stop
+  - filler_words: static phrases, or LLM-generated phrases during latency gaps
+  - lifecycle.graceful_stop: graceful exit before the agent leaves on stop
 """
+import asyncio
 import logging
 import os
 from typing import Any, Dict, Optional
 
-from agora_agent import Area, AsyncAgora
+from agora_agent import AsyncAgora, V3ApiError
 from agora_agent.agentkit import Agent as AgoraAgent
-from agora_agent.agentkit.vendors import OpenAI, DeepgramSTT, MiniMaxTTS
-from filler_config import build_filler_words, build_farewell
+from agora_agent.agentkit import secret_ref
+from agora_agent.agentkit.vendors import DeepgramSTT, MiniMaxTTS, OpenAI
+from filler_config import build_filler_words, build_graceful_stop, resolve_filler_mode
 
 logger = logging.getLogger("uvicorn.error")
 
-AGENT_SYSTEM_PROMPT = (
+AGENT_INSTRUCTIONS = (
     "You are a friendly, concise voice assistant. "
     "Keep replies to one or two sentences."
 )
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1/chat/completions"
 
+# Generated fillers need the LLM key as a project secret reference
+# ($secrets.<set>.<key>). A raw OPENAI_API_KEY is stored here on first use.
+SECRET_REF_PREFIX = "$secrets."
+GENERATED_KEY_SECRET_SET = "fillerwords"
+GENERATED_KEY_SECRET_KEY = "openai_api_key"
+
+# Limits of the v3 API for RTC sessions.
+MAX_CHANNEL_NAME_BYTES = 64
+MAX_RTC_UID = 2147483647
+
+TURN_DETECTION = {
+    "speech_threshold": 0.5,
+    "start_of_speech": {
+        "type": "vad",
+        "interrupt_duration_ms": 160,
+        "prefix_padding_ms": 300,
+    },
+    "end_of_speech": {"type": "vad", "silence_duration_ms": 480},
+}
+
+
+def validate_session_args(channel_name: str, agent_uid: int, user_uid: int) -> None:
+    """Reject values the v3 API would refuse before calling it."""
+    if not channel_name or not str(channel_name).strip():
+        raise ValueError("channel_name is required and cannot be empty")
+    if len(str(channel_name).encode("utf-8")) > MAX_CHANNEL_NAME_BYTES:
+        raise ValueError(f"channel_name must be at most {MAX_CHANNEL_NAME_BYTES} bytes")
+    if agent_uid <= 0:
+        raise ValueError("agent_uid is required and cannot be empty")
+    if user_uid <= 0:
+        raise ValueError("user_uid is required and cannot be empty")
+    if agent_uid > MAX_RTC_UID or user_uid > MAX_RTC_UID:
+        raise ValueError(f"agent_uid and user_uid must be at most {MAX_RTC_UID}")
+
 
 class Agent:
     """
     High-level wrapper for Agora Conversational AI Agent with filler-words and
-    graceful-exit support.
+    graceful-stop support.
 
     Uses the managed OpenAI vendor (Agora-managed, keyless) for conversation.
     Filler phrases are played during LLM latency so the experience feels natural.
-    Static mode is the default; each session can select generated mode, which
-    uses the SDK's default Engine-managed generator. FILLER_WORDS_MODE supplies
-    the default when a start request omits the mode.
-    A farewell_config ensures the agent says goodbye gracefully before stopping.
-    Static mode requires no custom LLM endpoint or public tunnel.
+    Static mode is the default and needs no keys. Generated mode asks Engine to
+    write the fillers with the session LLM, which V3 only allows with a
+    bring-your-own OPENAI_API_KEY sent as a project secret reference. FILLER_WORDS_MODE supplies the default when a
+    start request omits the mode. lifecycle.graceful_stop lets the agent finish
+    its goodbye before stopping.
     """
 
     def __init__(self):
@@ -53,7 +92,8 @@ class Agent:
             "Hi! Ask me anything — you'll hear me think out loud while I work.",
         )
 
-        # OpenAI is Agora-managed (keyless), like Deepgram/MiniMax. OPENAI_API_KEY is optional.
+        # OpenAI is Agora-managed (keyless), like Deepgram/MiniMax. OPENAI_API_KEY is
+        # optional for static fillers and required for generated fillers.
         self.openai_api_key = os.getenv("OPENAI_API_KEY")
         self.openai_base_url = os.getenv("OPENAI_BASE_URL")
         self.openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
@@ -63,101 +103,112 @@ class Agent:
             raise ValueError("AGORA_APP_ID and AGORA_APP_CERTIFICATE are required")
 
         self.client = AsyncAgora(
-            area=Area.US,
             app_id=self.app_id,
             app_certificate=self.app_certificate,
         )
 
-        # Track active sessions by agent_id
+        # Track active sessions by session ID
         self._sessions: Dict[str, Any] = {}
+        # Secret reference for generated mode, set once the key is stored.
+        self._generated_key_ref: Optional[str] = None
+        self._generated_key_lock = asyncio.Lock()
+
+    async def _generated_api_key(self) -> str:
+        """Return the LLM key as a project secret reference for generated fillers.
+
+        A `$secrets.<set>.<key>` value in OPENAI_API_KEY is used as is. A raw key
+        is written to the `fillerwords` secret set once per process, creating the
+        set or replacing its `openai_api_key` value, and then referenced.
+        """
+        if self.openai_api_key.startswith(SECRET_REF_PREFIX):
+            return self.openai_api_key
+        async with self._generated_key_lock:
+            if self._generated_key_ref is None:
+                try:
+                    await self.client.secrets.create(
+                        name=GENERATED_KEY_SECRET_SET,
+                        secrets={GENERATED_KEY_SECRET_KEY: self.openai_api_key},
+                    )
+                except V3ApiError as exc:
+                    if exc.status_code != 409:
+                        raise
+                    # The set already exists: replace the stored key value.
+                    await self.client.secrets.set_key(
+                        name=GENERATED_KEY_SECRET_SET,
+                        key=GENERATED_KEY_SECRET_KEY,
+                        value=self.openai_api_key,
+                    )
+                self._generated_key_ref = secret_ref(
+                    GENERATED_KEY_SECRET_SET, GENERATED_KEY_SECRET_KEY
+                )
+            return self._generated_key_ref
+
+    def _llm(self, api_key: Optional[str] = None) -> OpenAI:
+        # Without a key the LLM uses Agora-managed credentials. A BYO key needs the endpoint.
+        api_key = api_key or self.openai_api_key
+        byok = (
+            {
+                "api_key": api_key,
+                "base_url": self.openai_base_url or DEFAULT_OPENAI_BASE_URL,
+            }
+            if api_key
+            else {}
+        )
+        return OpenAI(
+            model=self.openai_model,
+            failure_message="Please wait a moment.",
+            max_history=50,
+            temperature=0.7,
+            **byok,
+        )
+
+    def configuration(
+        self, filler_words: Dict[str, Any], api_key: Optional[str] = None
+    ) -> AgoraAgent:
+        stt = DeepgramSTT(model="nova-3", language="en")
+        tts = MiniMaxTTS(model="speech-2.6-turbo", voice_id=self.tts_voice)
+
+        return (
+            AgoraAgent(
+                client=self.client,
+                instructions=AGENT_INSTRUCTIONS,
+                greeting=self.greeting,
+                turn_detection=TURN_DETECTION,
+                filler_words=filler_words,
+            )
+            .with_stt(stt)
+            .with_llm(self._llm(api_key))
+            .with_tts(tts)
+        )
 
     async def start(
         self,
         channel_name: str,
         agent_uid: int,
         user_uid: int,
-        output_audio_codec: Optional[str] = None,
         filler_words_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Start filler-words agent."""
-        if not channel_name or not str(channel_name).strip():
-            raise ValueError("channel_name is required and cannot be empty")
-        if agent_uid <= 0:
-            raise ValueError("agent_uid is required and cannot be empty")
-        if user_uid <= 0:
-            raise ValueError("user_uid is required and cannot be empty")
+        validate_session_args(channel_name, agent_uid, user_uid)
 
-        llm = OpenAI(
-            api_key=self.openai_api_key,
-            # The SDK requires an explicit endpoint for BYO keys. Keep the
-            # managed/keyless path unchanged and default BYO to OpenAI.
-            base_url=(
-                self.openai_base_url or DEFAULT_OPENAI_BASE_URL
-                if self.openai_api_key
-                else None
-            ),
-            model=self.openai_model,
-            system_messages=[{"role": "system", "content": AGENT_SYSTEM_PROMPT}],
-            greeting_message=self.greeting,
-            temperature=0.7,
-        )
+        mode = resolve_filler_mode(filler_words_mode)
+        if mode == "generated" and not self.openai_api_key:
+            raise ValueError(
+                "Generated filler words need OPENAI_API_KEY: V3 generates them with "
+                "a bring-your-own OpenAI LLM. Use static mode to run without a key."
+            )
 
-        stt = DeepgramSTT(model="nova-3")
-        tts = MiniMaxTTS(model="speech_2_6_turbo", voice_id=self.tts_voice)
-
-        parameters = {
-            "audio_scenario": "chorus",  # web client — ultra-low-latency chorus profile
-            "data_channel": "rtm",
-            "enable_error_message": True,
-            "enable_metrics": True,
-            "farewell_config": build_farewell(),
-        }
-        if isinstance(output_audio_codec, str) and output_audio_codec.strip():
-            parameters["output_audio_codec"] = output_audio_codec.strip()
-
-        filler_words = build_filler_words(filler_words_mode)
-        agora_agent = AgoraAgent(
-            client=self.client,
-            greeting=self.greeting,
-            failure_message="Please wait a moment.",
-            max_history=50,
-            turn_detection={
-                "config": {
-                    "speech_threshold": 0.5,
-                    "start_of_speech": {
-                        "mode": "vad",
-                        "vad_config": {
-                            "interrupt_duration_ms": 160,
-                            "prefix_padding_ms": 300,
-                        },
-                    },
-                    "end_of_speech": {
-                        "mode": "vad",
-                        "vad_config": {
-                            "silence_duration_ms": 480,
-                        },
-                    },
-                },
-            },
-            advanced_features={"enable_rtm": True},
-            parameters=parameters,
-            filler_words=filler_words,
-        )
-
-        agora_agent = (
-            agora_agent
-            .with_stt(stt)
-            .with_llm(llm)
-            .with_tts(tts)
-        )
-
-        session = agora_agent.create_async_session(
+        # Static mode sends the key directly; generated mode needs a secret reference.
+        api_key = await self._generated_api_key() if mode == "generated" else None
+        filler_words = build_filler_words(mode)
+        session = self.configuration(filler_words, api_key).create_async_session(
             channel=channel_name,
             agent_uid=str(agent_uid),
             remote_uids=[str(user_uid)],
-            enable_string_uid=False,
             idle_timeout=30,
-            expires_in=3600,
+            max_duration=3600,  # hard stop after one hour (seconds)
+            audio_scenario="chorus",  # web client → ultra-low-latency chorus profile
+            graceful_stop=build_graceful_stop(),
         )
 
         logger.info(
@@ -167,10 +218,11 @@ class Agent:
             agent_uid,
             user_uid,
             filler_words["content"]["mode"],
-            filler_words["trigger"]["fixed_time_config"]["response_wait_ms"],
+            filler_words["trigger"]["response_wait_ms"],
         )
 
         try:
+            # start() returns the session ID, which /stopAgent needs.
             agent_id = await session.start()
         except Exception:
             logger.exception(
@@ -197,22 +249,22 @@ class Agent:
         }
 
     async def stop(self, agent_id: str) -> None:
-        """Stop a running agent. Falls back to the stateless client path."""
+        """Stop a session. Succeeds if it has already ended or is already stopping."""
         if not agent_id or not str(agent_id).strip():
             raise ValueError("agent_id is required and cannot be empty")
 
         session = self._sessions.pop(agent_id, None)
-        if session:
-            try:
+        try:
+            if session:
                 await session.stop()
-                logger.info("Stopped agent from active session agent_id=%s", agent_id)
-                return
-            except Exception:
-                logger.warning(
-                    "Failed to stop agent from active session; falling back agent_id=%s",
-                    agent_id,
-                    exc_info=True,
-                )
+            else:
+                # Not started by this process, for example after a restart.
+                await self.client.stop_agent(agent_id)
+        except Exception:
+            # The agent may still be running. Keep the session so the caller can retry.
+            if session:
+                self._sessions[agent_id] = session
+            logger.exception("Failed to stop agent agent_id=%s", agent_id)
+            raise
 
-        logger.info("Stopping agent through client.stop_agent agent_id=%s", agent_id)
-        await self.client.stop_agent(agent_id)
+        logger.info("Stopped agent agent_id=%s", agent_id)

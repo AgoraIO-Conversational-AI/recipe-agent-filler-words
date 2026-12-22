@@ -1,14 +1,12 @@
 """Construction smoke: the real AgoraAgent is built and a session is created (SDK session faked).
 
 Closes the gap where the rest of the suite stubs the whole Agent (FakeAgent) and never
-exercises AgoraAgent construction — the exact path that agora-agents 2.3.x changed.
+exercises AgoraAgent construction — the path the V3 Platform API migration changed.
 """
 import asyncio
 import sys
 
 import pytest
-
-from filler_config import build_filler_words
 
 
 def _fresh_agent_module():
@@ -17,26 +15,28 @@ def _fresh_agent_module():
     return agent
 
 
-def test_start_constructs_real_agent_and_returns_shape(fake_env, monkeypatch):
-    agent = _fresh_agent_module()
-    monkeypatch.setenv("FILLER_WORDS_MODE", "static")
-    captured = {}
-
+def _capture_session(monkeypatch, captured, agent_id="test-agent-id"):
     class FakeSession:
         async def start(self):
-            return "test-agent-id"
+            return agent_id
 
         async def stop(self):
             captured["stopped"] = True
 
     def fake_create_async_session(self, **kwargs):
-        captured["channel"] = kwargs.get("channel")
-        captured["remote_uids"] = kwargs.get("remote_uids")
+        captured.update(kwargs)
         captured["filler_words"] = self.filler_words
         return FakeSession()
 
     from agora_agent.agentkit import Agent as AgoraAgent
     monkeypatch.setattr(AgoraAgent, "create_async_session", fake_create_async_session)
+
+
+def test_start_constructs_real_agent_and_returns_shape(fake_env, monkeypatch):
+    agent = _fresh_agent_module()
+    monkeypatch.setenv("FILLER_WORDS_MODE", "static")
+    captured = {}
+    _capture_session(monkeypatch, captured)
 
     instance = agent.Agent()
     result = asyncio.run(instance.start(channel_name="ch", agent_uid=111, user_uid=222))
@@ -46,6 +46,7 @@ def test_start_constructs_real_agent_and_returns_shape(fake_env, monkeypatch):
     assert result["status"] == "started"
     assert captured["channel"] == "ch"
     assert captured["remote_uids"] == ["222"]
+    assert captured["graceful_stop"] == {"enabled": True, "timeout_ms": 5000}
     assert captured["filler_words"]["content"]["mode"] == "static"
 
 
@@ -58,54 +59,29 @@ def test_start_constructs_real_agent_and_returns_shape(fake_env, monkeypatch):
 def test_start_passes_session_filler_mode_to_engine(
     fake_env, monkeypatch, default_mode, requested_mode, expected_mode,
 ):
-    agent = _fresh_agent_module()
     monkeypatch.setenv("FILLER_WORDS_MODE", default_mode)
-    for name in ("FILLER_LLM_BASE_URL", "FILLER_LLM_API_KEY", "FILLER_LLM_MODEL"):
-        monkeypatch.delenv(name, raising=False)
+    # Generated fillers need a bring-your-own LLM key on V3, as a secret reference.
+    monkeypatch.setenv("OPENAI_API_KEY", "$secrets.mykeys.openai_api_key")
+    agent = _fresh_agent_module()
     captured = {}
-
-    class FakeSession:
-        async def start(self):
-            return "test-generated-agent-id"
-
-    def fake_create_async_session(self, **kwargs):
-        captured["filler_words"] = self.filler_words
-        return FakeSession()
-
-    from agora_agent.agentkit import Agent as AgoraAgent
-    monkeypatch.setattr(AgoraAgent, "create_async_session", fake_create_async_session)
+    _capture_session(monkeypatch, captured, "test-generated-agent-id")
 
     result = asyncio.run(agent.Agent().start(
         channel_name="ch", agent_uid=111, user_uid=222,
         filler_words_mode=requested_mode,
     ))
 
-    content = captured["filler_words"]["content"]
     assert result["agent_id"] == "test-generated-agent-id"
-    assert content["mode"] == expected_mode
-    assert content["static_config"]["phrases"]
-    if expected_mode == "generated":
-        assert "llm_provider" not in content["generated_config"]
+    assert captured["filler_words"]["content"]["mode"] == expected_mode
 
 
-@pytest.mark.parametrize("mode", ["static", "generated"])
-def test_filler_trigger_survives_sdk_serialization(mode):
-    from agora_agent.agentkit import Agent as AgoraAgent
+def test_generated_mode_without_key_is_rejected_before_starting(fake_env, monkeypatch):
+    agent = _fresh_agent_module()
+    captured = {}
+    _capture_session(monkeypatch, captured)
 
-    filler_words = build_filler_words(mode)
-    properties = AgoraAgent(object(), filler_words=filler_words).to_properties(
-        channel="test-channel",
-        agent_uid="1",
-        remote_uids=[],
-        token="test-token",
-        allow_missing_vendor_categories={"asr", "llm", "tts"},
-    )
-
-    serialized = properties.filler_words.model_dump(exclude_none=True)
-    assert serialized["content"]["mode"] == mode
-    assert serialized["trigger"] == {
-        "mode": "fixed_time",
-        "fixed_time_config": {"response_wait_ms": 1500},
-    }
-    if mode == "generated":
-        assert "llm_provider" not in serialized["content"]["generated_config"]
+    with pytest.raises(ValueError, match="OPENAI_API_KEY"):
+        asyncio.run(agent.Agent().start(
+            channel_name="ch", agent_uid=111, user_uid=222, filler_words_mode="generated",
+        ))
+    assert captured == {}
